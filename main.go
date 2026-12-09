@@ -4,8 +4,8 @@ import (
 	"log"
 	"net/http"
 	"os"
-	"strconv"
-
+	//"strconv"
+	// No longer needed because order IDs are now stored as strings.
 	"github.com/gin-contrib/cors"
 	"github.com/gin-gonic/gin"
 )
@@ -66,7 +66,16 @@ func fetchOrders(c *gin.Context) {
 		return
 	}
 
-	// Get orders from the queue
+// Use Azure Service Bus when its connection string is configured.
+if os.Getenv("AZURE_SERVICEBUS_CONNECTION_STRING") != "" {
+	// Save orders before acknowledging their queue messages.
+	if err := saveOrdersFromServiceBus(c.Request.Context(), client.repo); err != nil {
+		log.Printf("Failed to process Service Bus orders: %s", err)
+		c.AbortWithStatus(http.StatusInternalServerError)
+		return
+	}
+} else {
+	// Retain the original queue integration as a fallback.
 	orders, err := getOrdersFromQueue()
 	if err != nil {
 		log.Printf("Failed to fetch orders from queue: %s", err)
@@ -74,16 +83,16 @@ func fetchOrders(c *gin.Context) {
 		return
 	}
 
-	// Save orders to database
-	err = client.repo.InsertOrders(orders)
-	if err != nil {
+	if err := client.repo.InsertOrders(orders); err != nil {
 		log.Printf("Failed to save orders to database: %s", err)
 		c.AbortWithStatus(http.StatusInternalServerError)
 		return
 	}
+}
 
 	// Return the orders to be processed
-	orders, err = client.repo.GetPendingOrders()
+	// Declare new variables to retrieve pending orders from the database.
+	orders, err := client.repo.GetPendingOrders()
 	if err != nil {
 		log.Printf("Failed to get pending orders from database: %s", err)
 		c.AbortWithStatus(http.StatusInternalServerError)
@@ -93,7 +102,7 @@ func fetchOrders(c *gin.Context) {
 	c.IndentedJSON(http.StatusOK, orders)
 }
 
-// Gets a single order from database by order ID
+// Gets a single order from database by order ID.
 func getOrder(c *gin.Context) {
 	client, ok := c.MustGet("orderService").(*OrderService)
 	if !ok {
@@ -102,14 +111,14 @@ func getOrder(c *gin.Context) {
 		return
 	}
 
-	id, err := strconv.Atoi(c.Param("id"))
-	if err != nil {
-		log.Printf("Failed to convert order id to int: %s", err)
+	// Validate the order ID without converting it to an integer.
+	sanitizedOrderId := c.Param("id")
+
+	if !validOrderID(sanitizedOrderId) {
+		log.Printf("Invalid order ID")
 		c.AbortWithStatus(http.StatusBadRequest)
 		return
 	}
-
-	sanitizedOrderId := strconv.FormatInt(int64(id), 10)
 
 	order, err := client.repo.GetOrder(sanitizedOrderId)
 	if err != nil {
@@ -138,14 +147,14 @@ func updateOrder(c *gin.Context) {
 		return
 	}
 
-	id, err := strconv.Atoi(order.OrderID)
-	if err != nil {
-		log.Printf("Failed to convert order id to int: %s", err)
+	// Validate the original order ID before updating its status.
+	sanitizedOrderId := order.OrderID
+
+	if !validOrderID(sanitizedOrderId) {
+		log.Printf("Invalid order ID")
 		c.AbortWithStatus(http.StatusBadRequest)
 		return
 	}
-
-	sanitizedOrderId := strconv.FormatInt(int64(id), 10)
 
 	sanitizedOrder := Order{
 		OrderID:    sanitizedOrderId,
@@ -154,14 +163,15 @@ func updateOrder(c *gin.Context) {
 		Status:     order.Status,
 	}
 
-	err = client.repo.UpdateOrder(sanitizedOrder)
+	// Declare a new error variable for the database update operation.
+	err := client.repo.UpdateOrder(sanitizedOrder)
 	if err != nil {
 		log.Printf("Failed to update order status: %s", err)
 		c.AbortWithStatus(http.StatusInternalServerError)
 		return
 	}
-
-	c.SetAccepted("202")
+	// Return HTTP 202 after the order status is successfully updated.
+	c.Status(http.StatusAccepted)
 }
 
 // Gets an environment variable or exits if it is not set
