@@ -1,0 +1,149 @@
+name: Build, Test, Release, and Deploy
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  # Public Docker Hub namespace. The access token is stored as a GitHub secret.
+  DOCKER_NAMESPACE: elliezhengdev
+
+jobs:
+  # Do not run the delivery pipeline until AKS and its credentials are ready.
+  Build:
+    if: ${{ vars.DEPLOY_ENABLED == 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v4
+        with:
+          username: ${{ env.DOCKER_NAMESPACE }}
+          password: ${{ secrets.DOCKER_PASSWORD }}
+
+      - name: Build and publish a test image
+        shell: bash
+        run: |
+          # Derive the service name from its repository, e.g. store-front-final.
+          service="${GITHUB_REPOSITORY##*/}"
+          service="${service%-final}"
+          image="$DOCKER_NAMESPACE/$service"
+          test_image="$image:final-test-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          docker pull "$image:final" || true
+          docker build --cache-from "$image:final" --build-arg BUILDKIT_INLINE_CACHE=1 -t "$test_image" .
+          docker push "$test_image"
+
+  Test:
+    needs: Build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v4
+        with:
+          username: ${{ env.DOCKER_NAMESPACE }}
+          password: ${{ secrets.DOCKER_PASSWORD }}
+
+      - name: Smoke test the built container image
+        shell: bash
+        run: |
+          service="${GITHUB_REPOSITORY##*/}"
+          service="${service%-final}"
+          test_image="$DOCKER_NAMESPACE/$service:final-test-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          docker pull "$test_image"
+
+          case "$service" in
+            store-front|store-admin)
+              # Verify the compiled web app and the Nginx configuration.
+              docker run --rm --entrypoint sh "$test_image" -c 'test -s /usr/share/nginx/html/index.html && test -s /usr/share/nginx/html/laptop.svg && grep -q "Best Buy" /usr/share/nginx/html/index.html'
+              docker run --rm --entrypoint nginx \
+                --add-host order-service:127.0.0.1 \
+                --add-host product-service:127.0.0.1 \
+                --add-host makeline-service:127.0.0.1 \
+                "$test_image" -t
+              ;;
+            order-service|product-service)
+              # Verify the health endpoint without requiring live Azure credentials.
+              if [[ "$service" == "order-service" ]]; then port=3000; else port=3002; fi
+              docker run -d --name smoke-test -e FASTIFY_ADDRESS=0.0.0.0 -p "127.0.0.1:$port:$port" "$test_image"
+              trap 'docker rm -f smoke-test >/dev/null 2>&1 || true' EXIT
+              ready=false
+              for attempt in {1..30}; do
+                if curl --fail --silent "http://127.0.0.1:$port/health"; then ready=true; break; fi
+                sleep 2
+              done
+              if [[ "$ready" != "true" ]]; then docker logs smoke-test; exit 1; fi
+              if [[ "$service" == "product-service" ]]; then
+                curl --fail --silent "http://127.0.0.1:$port/" | jq -e 'type == "array" and length > 0'
+              fi
+              ;;
+            makeline-service)
+              # The Go binary is compiled during Build. Live database and queue
+              # integration cannot be tested without Azure credentials.
+              docker run --rm --entrypoint sh "$test_image" -c 'test -x /main'
+              ;;
+            *) echo "Unexpected service repository: $service"; exit 1 ;;
+          esac
+
+  Release:
+    needs: Test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v4
+        with:
+          username: ${{ env.DOCKER_NAMESPACE }}
+          password: ${{ secrets.DOCKER_PASSWORD }}
+
+      - name: Publish the tested final image
+        shell: bash
+        run: |
+          service="${GITHUB_REPOSITORY##*/}"
+          service="${service%-final}"
+          image="$DOCKER_NAMESPACE/$service"
+          test_image="$image:final-test-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          release_image="$image:final-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          docker pull "$test_image"
+          # Retain the final tag and a unique release tag for the AKS rollout.
+          docker tag "$test_image" "$image:final"
+          docker tag "$test_image" "$release_image"
+          docker push "$image:final"
+          docker push "$release_image"
+
+  Deploy:
+    needs: Release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Deploy the tested release image and verify rollout
+        shell: bash
+        env:
+          KUBE_CONFIG_DATA: ${{ secrets.KUBE_CONFIG_DATA }}
+        run: |
+          set -euo pipefail
+          service="${GITHUB_REPOSITORY##*/}"
+          service="${service%-final}"
+          release_image="$DOCKER_NAMESPACE/$service:final-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+
+          # Decode the temporary Kubernetes credentials; never print their contents.
+          umask 077
+          export KUBECONFIG="$RUNNER_TEMP/final-kubeconfig"
+          trap 'rm -f "$KUBECONFIG"' EXIT
+          printf '%s' "$KUBE_CONFIG_DATA" | base64 --decode > "$KUBECONFIG"
+          kubectl -n default set image "deployment/$service" "$service=$release_image"
+          kubectl -n default rollout status "deployment/$service" --timeout=300s
+          kubectl -n default get deployment "$service" -o wide
+          kubectl -n default get pods -l "app=$service" -o wide
+          # Confirm that the Kubernetes Deployment uses the exact released image.
+          actual_image=$(kubectl -n default get deployment "$service" -o jsonpath='{.spec.template.spec.containers[0].image}')
+          test "$actual_image" = "$release_image"
